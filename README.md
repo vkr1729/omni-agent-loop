@@ -21,7 +21,7 @@ The system coordinates tasks using two local markdown files: `implementation_pla
 Usually a smart reasoning model (like Claude Opus). It analyzes your codebase, maps out a solution, and locks it into `implementation_plan.md` with clear checklists and success criteria.
 
 ### 2. The Executor
-Your coding CLI of choice (e.g., `cmd`, `agy`, `kimchi`, or `claude`). It reads the locked plan, writes the code, and creates tests to verify the changes.
+Your coding CLI of choice (e.g., `agy` or `claude`). It reads the locked plan, writes the code, and creates tests to verify the changes.
 
 ### 3. The Automated Loop (`build_and_test.sh`)
 This script manages the lifecycle of your changes through six automated phases:
@@ -45,8 +45,6 @@ If you don't specify models, the script falls back to sensible, pre-configured d
 | CLI Tool | Default Coding Model | Default Review Model |
 | :--- | :--- | :--- |
 | `agy` | Gemini 3.1 Pro (High) | Claude Opus 4.6 (Thinking) |
-| `cmd` | minimax-m3 | minimax-m3 |
-| `kimchi` | kimi-k2.6 | kimi-k2.6 |
 | `claude` | us.anthropic.claude-opus-4-6-v1 | us.anthropic.claude-opus-4-6-v1 |
 
 ### Examples
@@ -56,14 +54,14 @@ If you don't specify models, the script falls back to sensible, pre-configured d
 ./build_and_test.sh
 ```
 
-**Use Claude for coding, and Kimchi for the review phase:**
+**Use Claude for coding, and agy for the review phase:**
 ```bash
-./build_and_test.sh --impl-cli claude --review-cli kimchi
+./build_and_test.sh --impl-cli claude --review-cli agy
 ```
 
 **Override specific models entirely:**
 ```bash
-./build_and_test.sh --impl-cli cmd --model "super-minimax-v4" --review-cli agy --review-model "Claude Sonnet 3.5"
+./build_and_test.sh --impl-cli agy --model "Gemini 3.5 Flash" --review-cli claude --review-model "Claude Sonnet 3.5"
 ```
 
 > [!NOTE]
@@ -106,7 +104,7 @@ As long as your custom tool exits with `0` on success and outputs text, the orch
 * **`build_and_test.sh`** — The automated shell runner. It handles git diff tracking, API timeouts, CLI execution, and error recovery.
 * **`scripts/orchestrator.py`** — The controller backend. It parses bug reviews, updates `implementation_plan.md` state, archives old plan logs to `execution_history.md`, and runs logs through Headroom compression.
 * **`REVIEW_PROMPT_TEMPLATE.md`** — The prompt template used to guide the Review Model so it outputs structured bug reports that the Python parser can read.
-* **`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `KIMCHI.md`** — Model-specific rulesets to enforce clean coding habits (dry code, surgical changes, defensive error boundaries).
+* **`CLAUDE.md`, `GEMINI.md`** — Model-specific rulesets to enforce clean coding habits (dry code, surgical changes, defensive error boundaries).
 
 ---
 

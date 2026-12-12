@@ -192,9 +192,9 @@ def main():
             print(f"Error: Review file not found: {review_path}", file=sys.stderr)
             sys.exit(1)
         # Look for "#### Bug N:" between "🐛 Bugfix Plan" and "End of Bugfix Plan" markers
-        bugfix_section = re.search(r'(?i)🐛\s*Bugfix Plan(.*?)(?:End of Bugfix Plan|$)', content, re.DOTALL)
+        bugfix_section = re.search(r'(?i)(?:🐛\s*)?Bugfix Plan(.*?)(?:End of Bugfix Plan|$)', content, re.DOTALL)
         if bugfix_section:
-            bugs = re.findall(r'####\s*Bug\s+\d+:', bugfix_section.group(1))
+            bugs = re.findall(r'(?i)####\s*Bug\s+\d+:', bugfix_section.group(1))
             if bugs:
                 print(f"Found {len(bugs)} bug(s) in review output")
                 sys.exit(0)
@@ -242,7 +242,7 @@ def main():
         if re.search(bugfix_pattern, old_plan, re.DOTALL):
             new_plan = re.sub(
                 bugfix_pattern,
-                r'\1\n' + bugfix_content + r'\n',
+                lambda m: m.group(1) + '\n' + bugfix_content + '\n',
                 old_plan,
                 count=1,
                 flags=re.DOTALL

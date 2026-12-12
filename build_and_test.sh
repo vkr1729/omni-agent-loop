@@ -22,14 +22,10 @@ set -euo pipefail
 TEST_CMD="npm test"
 MAX_FIX_ITERATIONS=2
 DEFAULT_AGY_MODEL="Gemini 3.1 Pro (High)"
-DEFAULT_CMD_MODEL="minimax-m3"
-DEFAULT_KIMCHI_MODEL="kimi-k2.6"
 DEFAULT_CLAUDE_IMPL_MODEL="us.anthropic.claude-opus-4-6-v1"
-IMPL_CLI="cmd"
+IMPL_CLI="agy"
 IMPL_MODEL=""
 DEFAULT_REVIEW_AGY="Claude Opus 4.6 (Thinking)"
-DEFAULT_REVIEW_CMD="minimax-m3"
-DEFAULT_REVIEW_KIMCHI="kimi-k2.6"
 DEFAULT_REVIEW_CLAUDE="us.anthropic.claude-opus-4-6-v1"
 REVIEW_CLI=""
 REVIEW_MODEL=""
@@ -56,26 +52,6 @@ if [ -d "$HOME/.opencode/bin" ]; then
     export PATH="$HOME/.opencode/bin:$PATH"
 fi
 
-# Define cmd function if it's not defined
-if ! declare -F cmd &>/dev/null; then
-    cmd() {
-        local has_model=0
-        for arg in "$@"; do
-            if [[ "$arg" == "-m" || "$arg" == "--model" ]]; then
-                has_model=1
-                break
-            fi
-        done
-        
-        if [[ $has_model -eq 0 ]]; then
-            # command-code --model "deepseek/deepseek-v4-pro" "$@"
-            command-code --model "${DEFAULT_CMD_MODEL:-minimax-m3}" "$@"
-        else
-            command-code "$@"
-        fi
-    }
-    export -f cmd
-fi
 
 # Helper: run agy with the correct env isolation for a given account.
 # Both accounts use DBUS_SESSION_BUS_ADDRESS=/nonexistent to block keyring
@@ -178,9 +154,9 @@ while [[ $# -gt 0 ]]; do
         --help|-h)
             echo "Usage: ./build_and_test.sh [--dry-run] [--setup] [--capture] [--only-review] [--impl-cli <cli>] [--model <model>] [--review-cli <cli>] [--review-model <model>]"
             echo ""
-            echo "  --impl-cli     Implementation CLI to use (cmd, agy, kimchi, claude). Default: cmd"
+            echo "  --impl-cli     Implementation CLI to use (agy, claude). Default: agy"
             echo "  --model        Model to use for implementation. Defaults mapped per CLI."
-            echo "  --review-cli   Review CLI to bypass waterfall routing (cmd, agy, kimchi, claude)."
+            echo "  --review-cli   Review CLI to bypass waterfall routing (agy, claude)."
             echo "  --review-model Model to use for custom review."
             echo "  --dry-run      Preview all phases without making API calls"
             echo "  --setup        One-time setup: install agy CLI and authenticate accounts"
@@ -200,20 +176,16 @@ done
 if [ -z "$IMPL_MODEL" ]; then
     case "$IMPL_CLI" in
         agy)    IMPL_MODEL="$DEFAULT_AGY_MODEL" ;;
-        cmd)    IMPL_MODEL="$DEFAULT_CMD_MODEL" ;;
-        kimchi) IMPL_MODEL="$DEFAULT_KIMCHI_MODEL" ;;
         claude) IMPL_MODEL="$DEFAULT_CLAUDE_IMPL_MODEL" ;;
-        *)      IMPL_MODEL="$DEFAULT_CMD_MODEL" ;;
+        *)      IMPL_MODEL="$DEFAULT_AGY_MODEL" ;;
     esac
 fi
 
 if [ -n "$REVIEW_CLI" ] && [ -z "$REVIEW_MODEL" ]; then
     case "$REVIEW_CLI" in
         agy)    REVIEW_MODEL="$DEFAULT_REVIEW_AGY" ;;
-        cmd)    REVIEW_MODEL="$DEFAULT_REVIEW_CMD" ;;
-        kimchi) REVIEW_MODEL="$DEFAULT_REVIEW_KIMCHI" ;;
         claude) REVIEW_MODEL="$DEFAULT_REVIEW_CLAUDE" ;;
-        *)      REVIEW_MODEL="$DEFAULT_REVIEW_CMD" ;;
+        *)      REVIEW_MODEL="$DEFAULT_REVIEW_AGY" ;;
     esac
 fi
 
@@ -372,25 +344,6 @@ run_setup() {
 capture_changes() {
     log_phase "Phase 2: Capture Changes & Run Tests"
 
-    # 1a. Capture staged diff
-    log_step "Capturing staged changes (git diff --cached)..."
-    git diff --cached > "$DIFF_FILE" 2>/dev/null || true
-
-    if [ ! -s "$DIFF_FILE" ]; then
-        # Fallback: check unstaged changes
-        log_warn "No staged changes found. Checking unstaged working tree..."
-        git diff > "$DIFF_FILE" 2>/dev/null || true
-    fi
-
-    if [ ! -s "$DIFF_FILE" ]; then
-        log_success "No changes detected — nothing to review"
-        exit 0
-    fi
-
-    local diff_lines
-    diff_lines=$(wc -l < "$DIFF_FILE")
-    log_success "Captured ${diff_lines} lines of changes → IMPL_CHANGES.diff"
-
     # 1b. Run test suite
     log_step "Running test suite: ${BOLD}${TEST_CMD}${NC}..."
     local test_exit_code=0
@@ -419,11 +372,30 @@ capture_changes() {
     } >> "$TEST_REPORT"
 
     if [ "$test_exit_code" -eq 0 ]; then
-        log_success "All tests passed (exit code 0). Proceeding with code review."
+        log_success "All tests passed (exit code 0)."
         return 0
     fi
 
     log_warn "Tests failed (exit code ${test_exit_code}) → TEST_REPORT.md"
+
+    # 1a. Capture all changes against HEAD (staged, unstaged, and intent-to-add)
+    log_step "Capturing unified changes..."
+    git add -N . 2>/dev/null || true
+    if git rev-parse HEAD &>/dev/null; then
+        git diff HEAD > "$DIFF_FILE" 2>/dev/null || true
+    else
+        git diff --cached > "$DIFF_FILE" 2>/dev/null || true
+        git diff >> "$DIFF_FILE" 2>/dev/null || true
+    fi
+
+    if [ ! -s "$DIFF_FILE" ]; then
+        log_warn "No changes detected in diff, but tests are failing. Proceeding with review using only test report."
+    else
+        local diff_lines
+        diff_lines=$(wc -l < "$DIFF_FILE")
+        log_success "Captured ${diff_lines} lines of changes → IMPL_CHANGES.diff"
+    fi
+
     return 1
 }
 
@@ -582,35 +554,46 @@ build_review_prompt() {
 
     # Compress changes if headroom is available
     local compress_model="claude-opus"
-    local diff_content test_content headroom_note
+    local headroom_note
+    local diff_source="$DIFF_FILE"
+    local test_source="$TEST_REPORT"
+
     if python3 scripts/orchestrator.py has-headroom &>/dev/null; then
         log_step "Compressing diff using Headroom (model: ${compress_model})..."
-        diff_content=$(python3 scripts/orchestrator.py compress "$DIFF_FILE" diff "$compress_model")
+        diff_source="/tmp/headroom_diff_$$"
+        python3 scripts/orchestrator.py compress "$DIFF_FILE" diff "$compress_model" > "$diff_source"
+        
         log_step "Compressing test report using Headroom (model: ${compress_model})..."
-        test_content=$(python3 scripts/orchestrator.py compress "$TEST_REPORT" log "$compress_model")
+        test_source="/tmp/headroom_test_$$"
+        python3 scripts/orchestrator.py compress "$TEST_REPORT" log "$compress_model" > "$test_source"
+        
         headroom_note="> [!NOTE]
 > The DIFF and TEST REPORT sections below may be compressed via Headroom to optimize token usage. If you need details that were omitted (such as full function bodies or complete stack traces), you can ask the user to provide them from \`IMPL_CHANGES.diff\` or \`TEST_REPORT.md\` in the project root directory."
     else
         log_dim "Headroom not available. Using raw uncompressed context."
-        diff_content=$(cat "$DIFF_FILE")
-        test_content=$(cat "$TEST_REPORT")
         headroom_note=""
     fi
 
-    # Use awk for reliable multi-line substitution (sed chokes on large diffs)
-    awk -v diff="$diff_content" -v tests="$test_content" -v headroom="$headroom_note" '
+    # Use awk getline for streaming file injection (bypasses ARG_MAX limits)
+    awk -v diff_file="$diff_source" -v test_file="$test_source" -v headroom="$headroom_note" '
     {
         if ($0 == "{{IMPL_CHANGES_DIFF}}") {
-            print diff
+            while ((getline line < diff_file) > 0) print line
+            close(diff_file)
         } else if ($0 == "{{TEST_REPORT}}") {
-            print tests
+            while ((getline line < test_file) > 0) print line
+            close(test_file)
         } else if ($0 == "{{HEADROOM_NOTE}}") {
-            print headroom
+            if (headroom != "") print headroom
         } else {
             print $0
         }
     }
     ' "$REVIEW_TEMPLATE" > "$prompt_file"
+
+    # Clean up tmp headroom files if created
+    if [ "$diff_source" != "$DIFF_FILE" ]; then rm -f "$diff_source"; fi
+    if [ "$test_source" != "$TEST_REPORT" ]; then rm -f "$test_source"; fi
 
     echo "$prompt_file"
 }
@@ -619,8 +602,6 @@ execute_review_via_agy() {
     local config_dir="$1"
     local prompt_file="$2"
     local output_file="$PROJECT_DIR/.review_output.md"
-    local prompt_content
-    prompt_content=$(cat "$prompt_file")
 
     log_step "Sending review to agy (model: ${AGY_OPUS_MODEL})..."
 
@@ -632,7 +613,7 @@ execute_review_via_agy() {
     # NOTE: agy CLI has no --no-read / --no-workspace flag. The cd /tmp + HOME
     # override is the only way to prevent workspace files from being loaded into context.
     local tmp_prompt="/tmp/agy_prompt_$$"
-    echo "$prompt_content" > "$tmp_prompt"
+    cp "$prompt_file" "$tmp_prompt"
 
     local prompt_chars
     prompt_chars=$(wc -c < "$tmp_prompt")
@@ -855,25 +836,26 @@ run_executor() {
     
     if [ "$IMPL_CLI" = "agy" ]; then
         if $DRY_RUN; then
-            log_dim "[DRY RUN] Would execute: agy --model \"$IMPL_MODEL\" -p \"Execute\" --dangerously-skip-permissions --print-timeout 30m"
+            log_dim "[DRY RUN] Would execute: agy --model \"$IMPL_MODEL\" --dangerously-skip-permissions -i \"/goal Execute\" < /dev/null"
             return 0
         fi
-        log_dim "Running: agy --model \"$IMPL_MODEL\" -p \"Execute\" --dangerously-skip-permissions --print-timeout 30m"
-        agy --model "$IMPL_MODEL" -p "Execute" --dangerously-skip-permissions --print-timeout 30m || cmd_exit=$?
+        log_dim "Running: agy --model \"$IMPL_MODEL\" --dangerously-skip-permissions -i \"/goal Execute\""
+        agy --model "$IMPL_MODEL" --dangerously-skip-permissions -i "/goal Execute" < /dev/null || cmd_exit=$?
     elif [ "$IMPL_CLI" = "claude" ]; then
         if $DRY_RUN; then
-            log_dim "[DRY RUN] Would execute: claude --model \"$IMPL_MODEL\" -p \"Execute\" --permission-mode bypassPermissions"
+            log_dim "[DRY RUN] Would execute: claude --model \"$IMPL_MODEL\" --permission-mode bypassPermissions \"Execute\" < /dev/null"
             return 0
         fi
-        log_dim "Running: claude --model \"$IMPL_MODEL\" -p \"Execute\" --permission-mode bypassPermissions"
-        claude --model "$IMPL_MODEL" -p "Execute" --permission-mode bypassPermissions || cmd_exit=$?
+        log_dim "Running: claude --model \"$IMPL_MODEL\" --permission-mode bypassPermissions \"Execute\""
+        claude --model "$IMPL_MODEL" --permission-mode bypassPermissions "Execute" < /dev/null || cmd_exit=$?
+
     else
         if $DRY_RUN; then
-            log_dim "[DRY RUN] Would execute: $IMPL_CLI --model \"$IMPL_MODEL\" -p \"Execute\" --yolo --max-turns $max_turns"
+            log_dim "[DRY RUN] Would execute: $IMPL_CLI --model \"$IMPL_MODEL\" --yolo \"/goal Execute\" < /dev/null"
             return 0
         fi
-        log_dim "Running: $IMPL_CLI --model \"$IMPL_MODEL\" -p \"Execute\" --yolo --max-turns $max_turns"
-        $IMPL_CLI --model "$IMPL_MODEL" -p "Execute" --yolo --max-turns "$max_turns" || cmd_exit=$?
+        log_dim "Running: $IMPL_CLI --model \"$IMPL_MODEL\" --yolo \"/goal Execute\""
+        $IMPL_CLI --model "$IMPL_MODEL" --yolo "/goal Execute" < /dev/null || cmd_exit=$?
     fi
     
     return $cmd_exit
@@ -975,10 +957,8 @@ main() {
 
     local iteration=0
 
-    while [ "$iteration" -lt "$MAX_FIX_ITERATIONS" ]; do
-        iteration=$((iteration + 1))
-
-        if [ "$iteration" -gt 1 ]; then
+    while [ "$iteration" -le "$MAX_FIX_ITERATIONS" ]; do
+        if [ "$iteration" -gt 0 ]; then
             echo "" >&2
             echo -e "  ${BOLD}${YELLOW}─── Fix Iteration ${iteration}/${MAX_FIX_ITERATIONS} ───${NC}" >&2
         fi
@@ -988,12 +968,41 @@ main() {
         capture_changes || test_result=$?
         # test_result: 0 = tests pass, 1 = tests fail, exit = no changes found
 
+        if [ "$test_result" -eq 0 ]; then
+            if [ "$iteration" -gt 0 ]; then
+                log_success "All tests pass after fix iteration ${iteration}!"
+                if ! python3 scripts/orchestrator.py mark-bugfix-complete; then
+                    log_warn "Failed to mark bugfix complete. Check plan formatting."
+                fi
+            else
+                log_success "Initial state: All tests pass. Nothing to fix."
+            fi
+            
+            # Clean up artifacts
+            rm -f "$DIFF_FILE" "$TEST_REPORT"
+            echo "" >&2
+            echo -e "${BOLD}${GREEN}╔═══════════════════════════════════════════════════════╗${NC}" >&2
+            echo -e "${BOLD}${GREEN}║     ✅  ALL TESTS PASS — Loop Complete               ║${NC}" >&2
+            echo -e "${BOLD}${GREEN}╠═══════════════════════════════════════════════════════╣${NC}" >&2
+            echo -e "${BOLD}${GREEN}║  Route used:  ${CHOSEN_ROUTE_LABEL:-None}${NC}" >&2
+            echo -e "${BOLD}${GREEN}║  Iterations:  ${iteration}/${MAX_FIX_ITERATIONS}${NC}" >&2
+            echo -e "${BOLD}${GREEN}╚═══════════════════════════════════════════════════════╝${NC}" >&2
+            print_usage
+            exit 0
+        fi
+
         if $CAPTURE_ONLY; then
             log_success "Capture complete. Files written:"
             log_dim "  IMPL_CHANGES.diff ($(wc -c < "$DIFF_FILE") chars)"
             log_dim "  TEST_REPORT.md ($(wc -c < "$TEST_REPORT") chars)"
             exit 0
         fi
+
+        if [ "$iteration" -ge "$MAX_FIX_ITERATIONS" ]; then
+            break
+        fi
+        
+        iteration=$((iteration + 1))
 
         # Phase 3: Estimate
         estimate_tokens
@@ -1034,38 +1043,8 @@ main() {
         fi
 
         # Phase 6: Execute Fix
-        execute_fix
+        execute_fix || die "Executor crashed during bugfix. Aborting loop." 1
 
-        # Re-run tests to check if fix worked
-        log_phase "Verification: Re-running Tests"
-        log_step "Running: ${TEST_CMD}..."
-
-        local verify_exit=0
-        eval "$TEST_CMD" > /dev/null 2>&1 || verify_exit=$?
-
-        if [ "$verify_exit" -eq 0 ]; then
-            log_success "All tests pass after fix iteration ${iteration}!"
-
-            # Update the ACTIVE status to EXECUTION COMPLETE safely
-            if ! python3 scripts/orchestrator.py mark-bugfix-complete; then
-                log_warn "Failed to mark bugfix complete. Check plan formatting."
-            fi
-
-            # Clean up artifacts
-            rm -f "$DIFF_FILE" "$TEST_REPORT"
-
-            echo "" >&2
-            echo -e "${BOLD}${GREEN}╔═══════════════════════════════════════════════════════╗${NC}" >&2
-            echo -e "${BOLD}${GREEN}║     ✅  ALL TESTS PASS — Loop Complete               ║${NC}" >&2
-            echo -e "${BOLD}${GREEN}╠═══════════════════════════════════════════════════════╣${NC}" >&2
-            echo -e "${BOLD}${GREEN}║  Route used:  ${CHOSEN_ROUTE_LABEL}${NC}" >&2
-            echo -e "${BOLD}${GREEN}║  Iterations:  ${iteration}/${MAX_FIX_ITERATIONS}${NC}" >&2
-            echo -e "${BOLD}${GREEN}╚═══════════════════════════════════════════════════════╝${NC}" >&2
-            print_usage
-            exit 0
-        fi
-
-        log_warn "Tests still failing after iteration ${iteration}. $(( MAX_FIX_ITERATIONS - iteration )) attempts remaining."
     done
 
     # Exhausted all iterations
